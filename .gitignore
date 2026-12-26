@@ -1,0 +1,36 @@
+# Local builds and editor state
+/build/
+/bin/
+/obj/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.pdb
+*.exe
+!/dist/JumpCenter.exe
+*.zip
+
+# Keep game frames, calibration data and per-user logs local
+/samples/
+/screenshots/
+/captures/
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.log
+recent.txt
+timing*.txt
+adjustments.txt
+curve-*.txt
+readings.txt
+
+# Local configuration and credentials
+.env
+.env.*
+*.pem
+*.key
+Thumbs.db
+Desktop.ini
