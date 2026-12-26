@@ -14,11 +14,12 @@ namespace Landing {
         public double X, Y, Tx, Ty, Top, Radius, Quality, Slope;
         public double Dx { get { return Tx-X; } }
         public double Distance { get { return Math.Sqrt(Dx*Dx+(Ty-Y)*(Ty-Y)); } }
-        public bool Pawn, Ready, Round, Dot, Recovered;
+        public bool Pawn, Ready, Round, Dot, Recovered, Ended, HasRoof;
         public const double CamX=207.8;
         const double Root3=1.73205080757;
         const double MinDx=18;
         public bool ShortHop {get {return Ready&&Aim<75;}}
+        public bool Small {get{return Ready&&(Radius<34||Aim<80);}}
         public string Method {get{return Dot?"中心白点":Recovered?"轮廓复核":Round?"圆形顶面":"方形顶面";}}
         public double CamY;
         public double Aim {
@@ -66,9 +67,21 @@ namespace Landing {
             return (a[37]<<16)|(b[37]<<8)|c[37];
         }
         static double Clamp(double x,double min,double max){return Math.Max(min,Math.Min(max,x));}
+        // Match the bright score and replay control together on a dim screen.
+        // A result screen is read-only and never a press target.
+        bool IsResult(int sky) {
+            if(Math.Max(R(sky),Math.Max(B(sky),G(sky)))>183)return false;
+            int upper=0,lower=0;
+            for(int y=(int)(H*.19);y<H*.29;y+=2)
+                for(int x=80;x<320;x+=2)if(White(x,y))upper++;
+            for(int y=(int)(H*.73);y<H*.79;y+=2)
+                for(int x=162;x<322;x+=2)if(White(x,y))lower++;
+            return upper>H*.15 && lower>H*.90;
+        }
         void Analyze() {
             int y0=H*23/100,y1=H*34/100;
             int a=Median(y0),b=Median(y1);
+            if(IsResult(b)){Ended=true;Reason="本局已结束";return;}
             int bar=0;
             for(int y=2;y<Math.Min(105,y0);y++){
                 int c=Median(y);
@@ -108,6 +121,7 @@ namespace Landing {
             FindBoard();
             if(!Ready) FindProfile(false);
             if(!Ready) FindProfile(true);
+            HasRoof=Ready;
             FindDot();
         }
 
@@ -219,10 +233,16 @@ namespace Landing {
             }
             if(best==0)return;
             if(Ready && Quality>.88 && Math.Abs(tx-Tx)>7 && Math.Abs(Tx-cx)+4<Math.Abs(tx-cx))return;
+            if(Ready && Math.Abs(tx-Tx)>6 && Math.Abs(tx-cx)>5 && Math.Abs(Tx-cx)>5) {
+                Ready=false;Reason="白点与轮廓位置不一致";return;
+            }
             if(!Ready||Math.Abs(tx-Tx)>5){
                 Radius=Clamp(Math.Abs(tx-X)*.66,15,51);Top=Math.Round(ty-Radius*.57735);
             }
-            Dot=true;Ready=true;Tx=tx;Ty=ty+.65;Quality=1;
+            Dot=true;Ready=true;Tx=tx;
+            double dotY=ty+.65;
+            Ty=Math.Abs(dotY-ExpectedY(tx))<3 ? .82*dotY+.18*ExpectedY(tx):dotY;
+            Quality=1;
             Slope=(Y-Ty)/Math.Abs(Dx);
             Reason="已识别中心白点";
         }

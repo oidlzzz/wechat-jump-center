@@ -68,68 +68,125 @@ namespace Landing {
         }
     }
     internal sealed class Timing {
-        // Linear fit to travel observed on the Windows client. Keep the
-        // fixed input cost separate so that short hops do not skew long ones.
-        public const double Initial=4.12;
-        public const double Bias=48;
+        // A 240 ms range is a change in slope in the observed hold/travel
+        // relation. Invert it monotonically instead of blending distant jumps.
+        public const double Initial=4.375;
         public double Rate=Initial;
+        double shortRatio=1.0, delay=1.5;
+        readonly double[] adjust=new double[5];
+        readonly int[] seen=new int[5];
         public int Count;
-        // Local adjustments are measured in milliseconds. A short hop must
-        // never multiply a one-pixel measurement error across all long jumps.
-        readonly double[] trim=new double[6];
-        static double Bucket(double distance){return Math.Max(0,Math.Min(5,(distance-40)/45.0));}
-        public double Estimate(double distance) {
-            double p=Bucket(distance);
-            int i=(int)p,j=Math.Min(i+1,5);
-            return Rate*distance+Bias+trim[i]*(1-(p-i))+trim[j]*(p-i);
-        }
-        public double Duration(Frame a){return Estimate(a.Aim);}
-        public void Reset(double value) {
-            Rate=Math.Max(3,Math.Min(5.8,value));Count=0;
-            Array.Clear(trim,0,trim.Length);
-        }
-        public bool Learn(LandingError e,double ms) {
-            if(!e.Valid || !(e.Actual>13&&e.Actual<330) || !(ms>=110&&ms<=1470))return false;
-            double residual=ms-Estimate(e.Actual);
-            if(Math.Abs(residual)>Math.Min(86,ms*.19))return false;
-            double delta=Math.Max(-30,Math.Min(30,residual));
-            double p=Bucket(e.Actual);
-            double global=e.Actual<96 ? 0 : delta*(Count<3?.13:.055)/e.Actual;
-            Rate=Math.Max(3,Math.Min(5.8,Rate+global));
-            for(int i=0;i<trim.Length;i++){
-                double weight=Math.Max(0,1-Math.Abs(p-i));
-                trim[i]=Math.Max(-24,Math.Min(24,trim[i]+weight*delta*.17));
-            }
-            Count++;
-            return true;
-        }
         public static string Folder {
             get {return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"JumpCenter");}
         }
-        string PathName {
-            get {return Path.Combine(Folder,"timing.txt");}
+        static double Bound(double v,double a,double b){return Math.Max(a,Math.Min(b,v));}
+        static int Band(double ms){return Math.Min(4,(int)(ms/240));}
+        static double Median(List<double> v) {
+            v.Sort();int n=v.Count;
+            return (v[n/2]+v[(n-1)/2])*.5;
         }
-        public void Load(){
-            try{
-                double value;
-                if(!double.TryParse(File.ReadAllText(PathName),NumberStyles.Float,CultureInfo.InvariantCulture,out value)||
-                    !(value>=3&&value<=5.8))return;
-                Rate=value; Count=3;
-                string[] lines=File.ReadAllLines(Path.Combine(Folder,"adjustments.txt"));
-                if(lines.Length!=trim.Length+1||lines[0]!=Rate.ToString("F6",CultureInfo.InvariantCulture))return;
-                for(int i=0;i<trim.Length;i++)
-                    if(double.TryParse(lines[i+1],NumberStyles.Float,CultureInfo.InvariantCulture,out value)&&Math.Abs(value)<=24)
-                        trim[i]=value;
-            }catch {}
+        // Read valid older landing pairs only, with no dependence on the
+        // saved slope and offsets of the previous model.
+        public int Import(IEnumerable<string> lines) {
+            var factors=new List<double>();
+            var shortRates=new List<double>();
+            var regex=new System.Text.RegularExpressions.Regex(
+                @"([\d.,]+) px · ([\d.,]+) ms · 偏差 ([-+\d.,]+) px");
+            foreach(string line in lines) {
+                var m=regex.Match(line);
+                if(!m.Success)continue;
+                double d,ms,err;
+                if(!Parse(m.Groups[1].Value,out d)||!Parse(m.Groups[2].Value,out ms)||!Parse(m.Groups[3].Value,out err))continue;
+                double travel=d+err;
+                if(!(d>20&&d<310&&Math.Abs(err)<7&&ms>=110&&ms<1350))continue;
+                if(ms>=246&&ms<=340 && travel>50 && travel<81)shortRates.Add(ms/travel);
+                if(travel<83||travel>270)continue;
+                double factor=ms*(37+Band(ms))/travel/39;
+                if(factor>3.68&&factor<5.2)factors.Add(factor);
+            }
+            if(factors.Count<10)return 0;
+            double center=Median(factors);
+            factors.RemoveAll(delegate(double f){return Math.Abs(f-center)>.115;});
+            if(factors.Count<10)return 0;
+            Rate=Median(factors);
+            if(shortRates.Count>=4)shortRatio=Bound(Median(shortRates)/Rate,.98,1.02);
+            Count=factors.Count;
+            return Count;
+        }
+        static bool Parse(string s,out double number) {
+            return double.TryParse(s.Replace(',','.'),NumberStyles.Float,CultureInfo.InvariantCulture,out number)
+                   &&!double.IsNaN(number)&&!double.IsInfinity(number);
+        }
+        public double Estimate(double distance) {
+            double factor=Rate*39;
+            // The very shortest hops approach the game's minimum hold.
+            // Blend the low-distance correction only over its observed range.
+            double blend=Bound((distance-70)/12,0,1);
+            double s1=Rate*shortRatio*(1-blend)+factor/38*blend;
+            double value=distance*factor/37+adjust[0];
+            if(value>=240)value=Math.Max(240,distance*s1+adjust[1]);
+            for(int i=2;i<=4;i++){
+                double threshold=240*i;
+                if(value<threshold)break;
+                double next=distance*factor/(37+i)+adjust[i];
+                value=Math.Max(threshold,next);
+            }
+            return Bound(value,112,1460);
+        }
+        public double Duration(Frame a){return Math.Max(110,Estimate(a.Aim)-delay);}
+        public void MeasureOverhead(double requested,double elapsed) {
+            if(elapsed>=requested && elapsed-requested<7)
+                delay=Bound(.85*delay+.15*(elapsed-requested),0,4);
+        }
+        public void Reset(double value) {
+            Rate=Bound(value,3.4,5.5); Count=0;shortRatio=1;delay=1.5;
+            Array.Clear(adjust,0,adjust.Length);Array.Clear(seen,0,seen.Length);
+        }
+        public bool Learn(LandingError e,double ms) {
+            if(!e.Valid||!(e.Actual>13&&e.Actual<320)||!(ms>=110&&ms<=1470))return false;
+            int i=Band(ms);
+            double residual=ms-Estimate(e.Actual);
+            // Do not teach the model a system stall or a disputed landing.
+            if(Math.Abs(residual)>Math.Min(60,ms*.14)||Math.Abs(e.Along)>8)return false;
+            if(Math.Abs(ms-240*Math.Round(ms/240))<5)return false;
+            double correction=Bound(residual,-12,12);
+            double gain=Count<8?.15:.025;
+            if(i>=2){
+                double global=correction*gain/e.Actual;
+                Rate=Bound(Rate+global,3.4,5.5);
+            }
+            adjust[i]=Bound(adjust[i]+(seen[i]<6?.15:.08)*correction,-12,12);
+            seen[i]++;Count++;
+            return true;
+        }
+        string PathName {get{return Path.Combine(Folder,"curve-v3.txt");}}
+        public void Load() {
+            try {
+                if(File.Exists(PathName)){
+                    string[] lines=File.ReadAllLines(PathName);
+                    double[] v=new double[8];
+                    if(lines.Length==v.Length){
+                        bool ok=true;
+                        for(int j=0;j<v.Length;j++)if(!Parse(lines[j],out v[j]))ok=false;
+                        if(ok&&v[0]>=3.4&&v[0]<=5.5&&v[1]>=.98&&v[1]<=1.02){
+                            Rate=v[0];shortRatio=v[1];Count=(int)Bound(v[2],0,5000);
+                            for(int j=0;j<5;j++){adjust[j]=Bound(v[3+j],-12,12);seen[j]=Math.Min(6,Count/5);}
+                            return;
+                        }
+                    }
+                }
+                string log=Path.Combine(Folder,"recent.txt");
+                if(File.Exists(log)&&new FileInfo(log).Length<131072)Import(File.ReadLines(log));
+            }catch{}
         }
         public bool Save(){
             try{
                 Directory.CreateDirectory(Folder);
-                string[] values=new string[trim.Length+1];
-                values[0]=Rate.ToString("F6",CultureInfo.InvariantCulture);
-                for(int i=0;i<trim.Length;i++)values[i+1]=trim[i].ToString("F3",CultureInfo.InvariantCulture);
-                File.WriteAllText(PathName,values[0]);
-                File.WriteAllLines(Path.Combine(Folder,"adjustments.txt"),values);
+                var values=new List<double>{Rate,shortRatio,Count};values.AddRange(adjust);
+                string temp=PathName+".new";
+                File.WriteAllLines(temp,values.ConvertAll(v=>v.ToString("R",CultureInfo.InvariantCulture)).ToArray());
+                if(File.Exists(PathName))File.Replace(temp,PathName,null);
+                else File.Move(temp,PathName);
                 return true;
             }catch{return false;}
         }

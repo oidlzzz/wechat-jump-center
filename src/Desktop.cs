@@ -78,38 +78,66 @@ namespace Landing {
                 return new Frame(b);
             }
         }
-        public static double Hold(IntPtr h,Rectangle r,double ms,Func<bool> cancelled,Func<bool> abort){
-            if(ms<110||ms>1470) throw new Exception("计算时长超出范围，已暂停");
+        [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref Point p);
+        [DllImport("user32.dll",SetLastError=true)] static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
+        static bool SafeArea(Rectangle r,Point p){
+            return p.X>r.Left+r.Width*.09&&p.X<r.Right-r.Width*.09&&p.Y>r.Top+r.Height*.27&&p.Y<r.Bottom-r.Height*.10;
+        }
+        public static double Hold(IntPtr h,Rectangle r,double ms,bool windowInput,Func<bool> cancelled,Func<bool> abort){
+            if(ms<110||ms>1470)throw new Exception("计算时长超出范围，已暂停");
             Validate(h,r);
             if(Down(1)||Down(2)||Down(4))throw new Exception("检测到鼠标按键，已暂停");
             Point target=new Point(r.X+r.Width*63/100,r.Y+r.Height*78/100);
-            if(!Covers(h,target)||!SetCursorPos(target.X,target.Y))throw new Exception("无法定位游戏，已暂停");
-            Thread.Sleep(30);
+            if(!Covers(h,target))throw new Exception("按压位置被遮挡，已暂停");
+            IntPtr child=WindowFromPoint(target);
+            IntPtr coords=IntPtr.Zero;
+            if(windowInput){
+                Point q=target;
+                if(child==IntPtr.Zero||!ScreenToClient(child,ref q)||GetAncestor(child,2)!=h)
+                    throw new Exception("没有找到游戏画布，已暂停");
+                coords=new IntPtr((q.Y<<16)|(q.X&65535));
+            }else{
+                // In compatibility mode leave the cursor alone if it is
+                // already inside the playfield. A small tremor is harmless.
+                Point p;
+                if(!GetCursorPos(out p)||!SafeArea(r,p)||!Covers(h,p)) {
+                    if(!SetCursorPos(target.X,target.Y))throw new Exception("无法定位游戏，已暂停");
+                }
+                Thread.Sleep(35);
+                if(!GetCursorPos(out p)||!SafeArea(r,p)||!Covers(h,p))
+                    throw new Exception("鼠标移出游戏区域，已暂停");
+            }
             Validate(h,r);
-            Point p;
-            if(!GetCursorPos(out p)||p!=target||!Covers(h,p)||Down(1)||cancelled()||Stopped())
-                throw new OperationCanceledException();
-            bool fine=timeBeginPeriod(1)==0;
+            if(cancelled()||Stopped()||Down(1)||Down(2))throw new OperationCanceledException();
+            bool fine=timeBeginPeriod(1)==0,pressed=false;
             var watch=new Stopwatch();
             try{
                 try{
                     watch.Start();
-                    mouse_event(2,0,0,0,UIntPtr.Zero);
-                    while(true) {
+                    if(windowInput) {
+                        if(!PostMessage(child,0x0201,(IntPtr)1,coords))throw new Exception("窗口未接收按压，请改用鼠标模式");
+                    }else mouse_event(2,0,0,0,UIntPtr.Zero);
+                    pressed=true;
+                    while(true){
                         double remain=ms-watch.Elapsed.TotalMilliseconds;
                         if(remain<=0)break;
                         if(abort()||Stopped()||GetForegroundWindow()!=h)
                             throw new OperationCanceledException();
                         if(remain>3)Thread.Sleep(1);
-                        else Thread.SpinWait(120);
+                        else Thread.SpinWait(100);
                     }
-                } finally {
-                    mouse_event(4,0,0,0,UIntPtr.Zero);
+                }finally{
+                    if(pressed){
+                        // Release the same child that received the press,
+                        // including cancellation, focus loss and shutdown.
+                        if(windowInput){
+                            if(!PostMessage(child,0x0202,IntPtr.Zero,coords))
+                                throw new Exception("游戏未接收松开动作，请先检查窗口");
+                        }else mouse_event(4,0,0,0,UIntPtr.Zero);
+                    }
                     watch.Stop();
                 }
-            } finally { if(fine)timeEndPeriod(1); }
-            if(GetCursorPos(out p)&&(Math.Abs(p.X-target.X)>12||Math.Abs(p.Y-target.Y)>12))
-                throw new Exception("检测到鼠标移动，已暂停");
+            }finally{if(fine)timeEndPeriod(1);}
             return watch.Elapsed.TotalMilliseconds;
         }
     }

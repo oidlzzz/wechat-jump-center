@@ -27,17 +27,17 @@ namespace Landing {
                 stable++;
             }
             Why="等待平台停稳";
-            return stable>=((f.ShortHop||f.Recovered||f.Quality<.70)?3:2);
+            return stable>=((f.Small||f.Recovered||!f.HasRoof||f.Quality<.70)?3:2);
         }
     }
     internal sealed class History {
-        const int Limit=80;
+        const int Limit=300;
         readonly List<string> rows=new List<string>();
         string PathName {get{return Path.Combine(Timing.Folder,"recent.txt");}}
         public History(){
             try{
                 var file=new FileInfo(PathName);
-                if(file.Exists && file.Length<65536)rows.AddRange(File.ReadAllLines(PathName,Encoding.UTF8));
+                if(file.Exists && file.Length<131072)rows.AddRange(File.ReadAllLines(PathName,Encoding.UTF8));
             }catch{}
         }
         // Store only numeric measurements and short status messages. No

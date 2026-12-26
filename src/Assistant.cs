@@ -13,12 +13,12 @@ namespace Landing {
         readonly Timing timing=new Timing();
         readonly Button play=new Button(),once=new Button(),preview=new Button(),minus=new Button(),plus=new Button(),reset=new Button(),records=new Button();
         readonly History history=new History();
-        readonly CheckBox learn=new CheckBox();
+        readonly CheckBox learn=new CheckBox(),direct=new CheckBox();
         readonly Label message=new Label();
         readonly float z;
         volatile bool running,stop;
         volatile bool closePending;
-        bool autoLearn=true,viewingHistory,checking;
+        bool autoLearn=true,viewingHistory,checking,windowInput;
         Frame last;
         Bitmap picture;
         int jumps,rechecks;
@@ -43,10 +43,13 @@ namespace Landing {
             Btn(minus,"−",131,398,34,32,false,18);
             Btn(plus,"＋",231,398,34,32,false,16);
             Btn(reset,"恢复默认",275,398,83,32,false,12);
-            learn.Bounds=Box(27,434,236,26);learn.Text="根据实际落点自动校准";learn.Font=Ft(13,false);
+            learn.Bounds=Box(27,434,110,26);learn.Text="自动校准";learn.Font=Ft(13,false);
             learn.BackColor=Color.White;learn.ForeColor=Dark;learn.Checked=true;Controls.Add(learn);
+            direct.Bounds=Box(138,434,134,26);direct.Text="不移动鼠标";direct.Font=Ft(13,false);
+            direct.BackColor=Color.White;direct.ForeColor=Dark;direct.Checked=true;Controls.Add(direct);
             message.Bounds=Box(16,522,352,42);message.Font=Ft(13,false);message.TextAlign=ContentAlignment.MiddleCenter;message.ForeColor=Dark;
             message.Text=hint; Controls.Add(message);
+            direct.CheckedChanged+=delegate{Notify(direct.Checked?"仅向游戏窗口发送按压，需保持游戏在前台":"兼容模式会使用鼠标，按压时请勿切换窗口");};
             play.Click+=delegate{Begin(2);};once.Click+=delegate{Begin(1);};preview.Click+=delegate{Begin(0);};
             minus.Click+=delegate{Adjust(-.02);};plus.Click+=delegate{Adjust(.02);};
             reset.Click+=delegate{timing.Reset(Timing.Initial);error=null;Notify(timing.Save()?"已恢复默认力度":"本次已恢复，未能写入本地设置");};
@@ -87,7 +90,7 @@ namespace Landing {
             Controls.Add(b);
         }
         void Adjust(double d){
-            timing.Rate=Math.Max(3,Math.Min(5.8,timing.Rate+d));timing.Count=2;
+            timing.Rate=Math.Max(3.4,Math.Min(5.5,timing.Rate+d));timing.Count=2;
             Notify(timing.Save()?"力度已调整，跳短加大，跳远减小":"已调整，未能写入本地设置");
         }
         void Notify(string s){message.Text=s;Invalidate();}
@@ -101,7 +104,7 @@ namespace Landing {
                     dlg.Icon=Icon;dlg.MinimizeBox=false;dlg.MaximizeBox=false;
                     dlg.ClientSize=new Size(P(520),P(390));dlg.BackColor=BackColor;
                     Label info=new Label();
-                    info.Text="最近 80 条记录，仅保存在本机。偏差为正代表跳远，为负代表跳短。";
+                    info.Text="最近 300 条记录，仅保存在本机。偏差为正代表跳远，为负代表跳短。";
                     info.Bounds=Box(13,12,496,30);info.Font=Ft(12,false);info.ForeColor=Quiet;
                     info.TextAlign=ContentAlignment.MiddleLeft;
                     TextBox list=new TextBox();
@@ -133,7 +136,7 @@ namespace Landing {
                 history.Add("暂停 · 未找到可用的游戏窗口");
                 Notify("请打开电脑版微信「跳一跳」，不要最小化");return;
             }
-            stop=false;running=true;checking=false;rechecks=0;autoLearn=learn.Checked;
+            stop=false;running=true;checking=false;rechecks=0;autoLearn=learn.Checked;windowInput=direct.Checked;
             UpdateButtons();
             Notify("正在确认游戏窗口…");
             Desktop.SetForegroundWindow(h);
@@ -142,7 +145,7 @@ namespace Landing {
         }
         void UpdateButtons(){
             play.Text=running?"停止":"开始连跳"; play.BackColor=running?Color.FromArgb(163,65,47):Teal;
-            records.Enabled=learn.Enabled=minus.Enabled=plus.Enabled=reset.Enabled=once.Enabled=preview.Enabled=!running;
+            direct.Enabled=records.Enabled=learn.Enabled=minus.Enabled=plus.Enabled=reset.Enabled=once.Enabled=preview.Enabled=!running;
             Invalidate();
         }
         bool Cancelled(){return stop||Desktop.Stopped();}
@@ -172,10 +175,12 @@ namespace Landing {
             Frame f=null;
             Stopwatch timer=Stopwatch.StartNew();
             long update=first==null?520:0;
-            bool retry=false;
+            bool retry=false;int results=0;
             while(timer.ElapsedMilliseconds<6200){
                 if(Cancelled())throw new OperationCanceledException();
                 f=first??Desktop.Read(h,r); first=null;
+                results=f.Ended?results+1:0;
+                if(results>=2)throw new Exception("本局已结束，请先手动再玩一局");
                 if(gate.Accept(f)){
                     if(retry)Invoke(new Action(delegate{
                         checking=false;
@@ -194,12 +199,15 @@ namespace Landing {
                 Wait(timer.ElapsedMilliseconds<1500?92:165,h);
             }
             if(f!=null&&f.Pawn)ShowFrame(f,"已暂停");
+            if(windowInput&&before!=null&&f!=null&&f.Ready&&!f.Advanced(before))
+                throw new Exception("画面未变，请取消勾选「不移动鼠标」后再试");
             throw new Exception(gate.Why+"，重试 6 秒后暂停");
         }
         void Run(IntPtr h,int mode){
             string result="已停止";
             string kind=mode==0?"预览":mode==1?"单跳":"连跳";
             int startCount=jumps;
+            string pending=null;
             try{
                 Thread.Sleep(190);
                 for(int k=0;k<14&&Desktop.GetForegroundWindow()!=h;k++){if(Cancelled())throw new OperationCanceledException();Thread.Sleep(55);}
@@ -226,19 +234,23 @@ namespace Landing {
                         f=StableFrame(h,r,before,latest);
                     }
                     double ms=timing.Duration(f);
-                    double elapsed=Desktop.Hold(h,r,ms,Cancelled,delegate{return closePending;});
+                    double elapsed=Desktop.Hold(h,r,ms,windowInput,Cancelled,delegate{return closePending;});
+                    timing.MeasureOverhead(ms,elapsed);
+                    pending=String.Format("第 {0} 跳 · {1} · {2} · {3:0.0} px · 实按 {4:0} ms，预计 {5:0} ms",jumps+1,
+                        windowInput?"窗口":"鼠标",f.Method,f.Aim,elapsed,ms);
                     Invoke(new Action(delegate{jumps++;error=null;Notify("正在等棋子落稳…");}));
                     Wait(1010,h);
                     Frame next=StableFrame(h,r,f);
                     LandingError e=LandingError.Measure(f,next);
+                    pending=null;
                     bool saved=true,learned=false;
                     Invoke(new Action(delegate{
                         if(e.Valid)error=e.Along;
-                        learned=autoLearn&&timing.Learn(e,elapsed);
+                        learned=autoLearn&&Math.Abs(elapsed-ms)<10&&timing.Learn(e,elapsed);
                         if(learned)saved=timing.Save();
-                        history.Add(String.Format("第 {0} 跳 · {1}{2} · {3:0.0} px · {4:0} ms · {5}",jumps,
+                        history.Add(String.Format("第 {0} 跳 · {1}{2} · {3:0.0} px · {4:0} ms · {5} · {6}",jumps,
                             f.ShortHop?"短跳 ":"",f.Method,f.Aim,elapsed,
-                            e.Valid?"偏差 "+e.Along.ToString("+0.0;-0.0;0.0")+" px":"偏差待确认"));
+                            e.Valid?"偏差 "+e.Along.ToString("+0.0;-0.0;0.0")+" px":"偏差待确认",windowInput?"窗口":"鼠标"));
                         Invalidate();
                     }));
                     string feedback=!saved?"校准成功，未能写入本地设置":!e.Valid?"平台已变化，本跳未校准":
@@ -254,6 +266,7 @@ namespace Landing {
             finally{
                 BeginInvoke(new Action(delegate{
                     checking=false;running=false;
+                    if(pending!=null)history.Add(pending+" · 未确认落稳");
                     string summary=kind+(mode==0?"":" "+(jumps-startCount)+" 次")+(rechecks>0?" · 复核 "+rechecks+" 次":"");
                     history.Add(summary+" · "+result);
                     UpdateButtons();Notify(result);
@@ -308,7 +321,7 @@ namespace Landing {
             base.OnPaint(e);if(z<.1f)return;
             Graphics g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
             TextAt(g,"落点助手",18,12,132,40,23,Dark,true,false);
-            TextAt(g,"微信跳一跳  v2.0",131,18,144,32,13,Quiet,false,false);
+            TextAt(g,"微信跳一跳  v3.0",131,18,144,32,13,Quiet,false,false);
             Fill(g,Box(285,18,81,28),running?Teal:Pale,13);
             TextAt(g,checking?"复核中":running?"运行中":"已暂停",285,18,81,28,12,running?Color.White:Teal,true,true);
             PaintScene(g);

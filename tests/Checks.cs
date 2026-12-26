@@ -7,7 +7,7 @@ namespace Landing {
     internal static class Checks {
         static int count=0;
         static void Check(bool condition,string desc) {
-            if(!condition)throw new ApplicationException("Check failed: "+desc);
+            if(!condition){Console.Error.WriteLine("Check failed: "+desc);Environment.Exit(1);}
             count++;
         }
         static void TrackingChecks(Frame a,Frame b) {
@@ -95,7 +95,8 @@ namespace Landing {
             double before=t.Rate;
             Check(!t.Learn(new LandingError{Actual=155,Valid=false},742)&&before==t.Rate,"invalid alignment");
             Check(!t.Learn(new LandingError{Actual=155,Valid=true},1200)&&before==t.Rate,"timing outlier");
-            Check(t.Learn(new LandingError{Actual=155,Valid=true},722)&&t.Rate>before,"correct short jump");
+            Check(!t.Learn(new LandingError{Actual=155,Valid=true},722)&&t.Rate==before,"hold at transition");
+            Check(t.Learn(new LandingError{Actual=155,Valid=true},700)&&t.Rate>before,"correct short jump");
             before=t.Rate;
             Check(t.Learn(new LandingError{Actual=155,Valid=true},660)&&t.Rate<before,"correct overshoot");
             double longMs=t.Estimate(215),shortMs=t.Estimate(42);
@@ -103,7 +104,9 @@ namespace Landing {
             Check(t.Estimate(42)>shortMs+8 && Math.Abs(t.Estimate(215)-longMs)<.001,"isolate short hops");
             Check(!t.Learn(new LandingError{Actual=42,Valid=true},620),"reject anomalous sample");
             t.Reset(Timing.Initial);
-            Check(Math.Abs(t.Estimate(42)-Timing.Initial*42-Timing.Bias)<.001,"clear trim");
+            Check(Math.Abs(t.Estimate(42)-Timing.Initial*42*39/37)<.001,"clear trim");
+            for(double x=20;x<=300;x+=.25)
+                Check(t.Estimate(x+.25)>=t.Estimate(x)-.001,"monotone press curve");
             foreach(Color c in new Color[]{Color.Black,Color.White,Color.FromArgb(240,207,155),Color.FromArgb(55,54,94)}){
                 using(var blank=new Bitmap(400,750)){
                     using(Graphics g=Graphics.FromImage(blank))g.Clear(c);
