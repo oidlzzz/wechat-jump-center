@@ -14,15 +14,19 @@ namespace Landing {
         public double X, Y, Tx, Ty, Top, Radius, Quality, Slope;
         public double Dx { get { return Tx-X; } }
         public double Distance { get { return Math.Sqrt(Dx*Dx+(Ty-Y)*(Ty-Y)); } }
-        public bool Pawn, Ready, Round, Dot;
+        public bool Pawn, Ready, Round, Dot, Recovered;
         public const double CamX=207.8;
+        const double Root3=1.73205080757;
+        const double MinDx=18;
+        public bool ShortHop {get {return Ready&&Aim<75;}}
+        public string Method {get{return Dot?"中心白点":Recovered?"轮廓复核":Round?"圆形顶面":"方形顶面";}}
         public double CamY;
         public double Aim {
             get {
                 double dx=Math.Abs(Dx);
                 // Orthographic projection shortens the vertical screen axis.
                 // On turns a previous miss is almost perpendicular to this jump.
-                double dy=(Y-Ty)*Math.Sqrt(3);
+                double dy=(Y-Ty)*Root3;
                 dy=Clamp(dy,dx-38,dx+38);
                 return Math.Sqrt((dx*dx+dy*dy)/2);
             }
@@ -70,7 +74,18 @@ namespace Landing {
                 int c=Median(y);
                 if(Diff(c,a)<24){bar=y;break;}
             }
-            if(bar<8)bar=0;
+            // A pale background can be close in color to the white title bar.
+            // Check the full-width break before assuming there is no bar.
+            if(bar<8) {
+                bar=0; int edge=4;
+                for(int y=11;y<Math.Min(100,y0);y++){
+                    int prev=Median(y-1), next=Median(y+1);
+                    int d=Diff(prev,next);
+                    if(d>edge && Math.Min(R(prev),Math.Min(G(prev),B(prev)))>229 && Diff(next,a)<26) {
+                        bar=y;edge=d;
+                    }
+                }
+            }
             CamY=(H+bar-1)/2.0+6.6;
             if(Math.Max(Math.Max(R(a),G(a)),B(a))<157||Diff(a,b)>43) {
                 Reason="画面不在对局中，请检查游戏窗口"; return;
@@ -89,8 +104,10 @@ namespace Landing {
             }
             FindPawn();
             if(!Pawn) return;
-            Reason="目标不清晰，已停止按压";
+            Reason="没有确认平台中心";
             FindBoard();
+            if(!Ready) FindProfile(false);
+            if(!Ready) FindProfile(true);
             FindDot();
         }
 
@@ -135,23 +152,31 @@ namespace Landing {
             if(ny>=5)Y=sy/ny;
             Pawn=true;
         }
+        bool BehindPawn(int x,int y){
+            return Math.Abs(x-X)<(y<Y-21?13:16) && y>Y-73 && y<Y+10;
+        }
         bool Mark(int x,int y) {
             return x>=4 && x<W-4 && y>0 && y<H && silhouette[y*W+x]!=0 &&
-                !(Math.Abs(x-X)<18 && y>Y-77 && y<Y+10);
+                !BehindPawn(x,y);
         }
         double ExpectedY(double x){
             return CamY-Math.Abs(x-CamX)*.577350269;
         }
         bool Plausible(double x,double y) {
-            return Math.Abs(x+X-2*CamX)<36 && Math.Abs(y+Y-2*CamY)<27 &&
-                Math.Abs(y-ExpectedY(x))<10 && Math.Abs(x-X)>43 && Math.Abs(x-X)<286;
+            double dx=Math.Abs(x-X),dy=Y-y;
+            // Close platforms can be one pawn-width apart. Test the camera
+            // midpoint and the vertical step instead of excluding short moves.
+            return dx>=MinDx && dx<286 && dy>4 && dy*Root3>dx-58 && dy*Root3<dx+58 &&
+                Math.Abs(x+X-2*CamX)<Math.Min(36,.65*dx+6) && Math.Abs(y+Y-2*CamY)<27 &&
+                Math.Abs(y-ExpectedY(x))<10 && x>=13 && x<W-13;
         }
         // A center marker is a small isolated white ellipse. Require both
         // geometry and a darker ring so a white platform cannot act as a dot.
         bool White(int x,int y) {
             int p=C[y*W+x];
-            return Math.Min(R(p),Math.Min(G(p),B(p)))>=233&&
-                Math.Max(R(p),Math.Max(G(p),B(p)))-Math.Min(R(p),Math.Min(G(p),B(p)))<17;
+            int low=Math.Min(R(p),Math.Min(G(p),B(p)));
+            return low>=221 && R(p)+G(p)+B(p)>=695 &&
+                Math.Max(R(p),Math.Max(G(p),B(p)))-low<31;
         }
         void FindDot(){
             double best=0,tx=0,ty=0;
@@ -171,26 +196,39 @@ namespace Landing {
                         if(!White(x-10,y+i))k++;
                         if(!White(x+10,y+i))k++;
                     }
-                    if(w<44||k<42)continue;
+                    if(w<39||k<41)continue;
                     int l=x,r=x,t=y,b=y;
                     while(l>x-10 && White(l-1,y))l--;
                     while(r<x+10 && White(r+1,y))r++;
                     while(t>y-6 && White(x,t-1))t--;
                     while(b<y+6 && White(x,b+1))b++;
-                    if(r-l<9||r-l>16||b-t<4||b-t>10)continue;
-                    double score=w+k-.75*Math.Abs(y-ExpectedY(x));
+                    if(r-l<8||r-l>16||b-t<4||b-t>10)continue;
+                    double mx=(l+r)*.5, my=(t+b)*.5;
+                    if(!Plausible(mx,my+.65))continue;
+                    int support=0;
+                    for(int i=-7;i<=7;i+=2) {
+                        if(Mark(x+i,y+5))support++;
+                        if(Mark(x+i,y-5))support++;
+                    }
+                    if(support<9 && (!Ready||Math.Abs(mx-Tx)>3))continue;
+                    double score=w+k-.75*Math.Abs(y-ExpectedY(x))-.75*Math.Abs(mx-x)
+                        -Math.Abs(my-y)-.10*Math.Abs(mx-cx);
+                    if(Ready)score-=Math.Min(25,Math.Abs(mx-Tx)*2.5);
                     if(score>best){best=score;tx=(l+r)*.5;ty=(t+b)*.5;}
                 }
             }
             if(best==0)return;
-            if(!Ready||Math.Abs(tx-Tx)>5){Radius=51;Top=ty-30;}
+            if(Ready && Quality>.88 && Math.Abs(tx-Tx)>7 && Math.Abs(Tx-cx)+4<Math.Abs(tx-cx))return;
+            if(!Ready||Math.Abs(tx-Tx)>5){
+                Radius=Clamp(Math.Abs(tx-X)*.66,15,51);Top=Math.Round(ty-Radius*.57735);
+            }
             Dot=true;Ready=true;Tx=tx;Ty=ty+.65;Quality=1;
             Slope=(Y-Ty)/Math.Abs(Dx);
             Reason="已识别中心白点";
         }
         void FindBoard(){
             int attempts=0;
-            int lo=(int)(H*.28),hi=(int)(Y-29);
+            int lo=(int)(H*.28),hi=(int)(Y-9);
             for(int y=lo;y<hi;y++){
                 for(int x=6;x<W-6;x++){
                     if(!Mark(x,y))continue;
@@ -198,7 +236,7 @@ namespace Landing {
                     while(x<W-5&&Mark(x,y))x++;
                     if(x-start<5)continue;
                     int cx=(start+x-1)/2;
-                    if(Math.Abs(cx-X)<36||Math.Abs(cx-X)>305) continue;
+                    if(Math.Abs(cx-X)<MinDx-4||Math.Abs(cx-X)>305) continue;
                     double s=0;int n=0;
                     for(int k=0;k<=10;k++) {
                         int j=y+k,l=cx,r=cx;
@@ -211,14 +249,14 @@ namespace Landing {
                     }
                     if(n<7)continue;
                     double center=s/n;
-                    if(Math.Abs(center-X)<43 || center<18 || center>W-18)continue;
+                    if(Math.Abs(center-X)<MinDx-3 || center<13 || center>W-13)continue;
                     if(Math.Abs(center+X-2*CamX)>39) continue;
                     double guessY=ExpectedY(center);
                     if(guessY<y-11||guessY>y+75) continue;
                     // Look for the two visible upper edges of a diamond or a cylinder.
                     Fit(center,y,guessY);
                     if(Ready)return;
-                    if(++attempts>=5||Quality>.48)return;
+                    if(++attempts>=4)return;
                 }
             }
         }
@@ -233,7 +271,7 @@ namespace Landing {
             }
             for(int kind=0;kind<=1;kind++){
                 for(int tx=(int)seed-5;tx<=(int)seed+5;tx++)
-                for(int rad=18;rad<=96;rad++){
+                for(int rad=11;rad<=96;rad++){
                     double expected=guessY-rad*.57735;
                     if(Math.Abs(expected-top)>19)continue;
                     for(int ty=top-2;ty<=top+1;ty++){
@@ -242,10 +280,11 @@ namespace Landing {
                             int x=tx+k;
                             if(x<min||x>max)continue;
                             double h=kind==0 ? Math.Abs(k):rad-Math.Sqrt(rad*rad-k*k);
+                            if(BehindPawn(x,(int)(ty+h*.577350269)))continue;
                             double diff=Math.Abs(roof[x]-(ty+h*.577350269));
                             hit+=Math.Max(-.7,1-diff*.22);total++;
                         }
-                        if(total<14)continue;
+                        if(total<Math.Max(9,rad*.54))continue;
                         double score=hit/total;
                         double cy=ty+rad*.57735;
                         // The far right wall is free of the cast shadow.
@@ -262,19 +301,111 @@ namespace Landing {
                     }
                 }
             }
-            if(best<Quality)return;
-            Quality=best;Top=by;Radius=br;Round=circle;
-            Tx=Math.Abs(seed-bx)<1.4 ? (seed+bx)*.5:bx;
+            if(best<.56)return;
+            double centerX=Math.Abs(seed-bx)<1.4 ? (seed+bx)*.5:bx;
             double faceY=by+br*.57735;
+            if(!Plausible(centerX,faceY))return;
+            Quality=best;Top=by;Radius=br;Round=circle;
+            Tx=centerX;
             Ty=.27*faceY+.73*ExpectedY(Tx);
             Slope=(Y-Ty)/Math.Abs(Dx);
-            Ready=best>.56 && Plausible(Tx,faceY) && Slope>.29 && Slope<.94 && Math.Abs(Dx)>43 &&
-                Math.Abs(Dx)<286 && Distance<325 && Ty>H*.27 && Ty<H*.67;
+            Ready=Plausible(Tx,Ty) && (Math.Abs(Dx)<66 || (Slope>.25 && Slope<1.02))
+                && Distance<330 && Ty>H*.27 && Ty<H*.67;
             if(Ready)Reason="已识别平台中心";
         }
+        // Backup search for a masked apex or a small top that did not produce
+        // a usable seed. The midpoint constrains the search, but cannot by
+        // itself authorize a jump: a real roof and a filled face are required.
+        void FindProfile(bool edges) {
+            int cx=(int)Math.Round(2*CamX-X);
+            if(cx<0||cx>=W)return;
+            int cy=(int)Math.Round(ExpectedY(cx));
+            int[] roof=new int[W],second=new int[W],third=new int[W];
+            int lo=Math.Max(4,cx-115),hi=Math.Min(W-5,cx+115);
+            for(int x=lo;x<=hi;x++){
+                roof[x]=second[x]=third[x]=cy+85;
+                for(int y=cy-73;y<cy+12;y++){
+                    if(!Mark(x,y)||!Mark(x,y+1)||!(Mark(x,y+2)||Mark(x,y+3)))continue;
+                    if(edges&&Diff(C[(y-2)*W+x],C[(y+1)*W+x])<25)continue;
+                    if(roof[x]>cy+12)roof[x]=y;
+                    else if(second[x]>cy+12)second[x]=y;
+                    else {third[x]=y;break;}
+                    if(!edges)break;
+                    y+=5;
+                }
+            }
+            double best=0, bestX=0, bestY=0, bestR=0, bestTop=0;
+            bool round=false;
+            for(int x=Math.Max(14,cx-20);x<=Math.Min(W-15,cx+20);x++) {
+                double y=ExpectedY(x);
+                if(!Plausible(x,y)||roof[x]>y-3)continue;
+                int mid=(int)Math.Round(y);
+                int fill=0;
+                for(int i=-6;i<=6;i+=3)for(int j=-4;j<=4;j+=2)
+                    if(Mark(x+i,mid+j))fill++;
+                if(fill<15)continue;
+                for(int v=0;v<(edges?3:1);v++)for(int d=-3;d<=3;d++){
+                    int top=(v==0?roof[x]:v==1?second[x]:third[x])+d;
+                    int radius=(int)Math.Round((y-top)*Root3);
+                    if(radius<10||radius>94)continue;
+                    for(int shape=0;shape<=1;shape++){
+                        int n=0,good=0,positive=0,negative=0;
+                        double loss=0;
+                        for(int k=-radius+1;k<radius;k+=2){
+                            int u=x+k;
+                            if(u<lo||u>hi)continue;
+                            double h=shape==0 ? radius-Math.Abs(k):Math.Sqrt(radius*radius-k*k);
+                            double edge=y-h/Root3;
+                            if(BehindPawn(u,(int)edge))continue;
+                            double diff=Math.Abs(roof[u]-edge);
+                            if(edges)diff=Math.Min(diff,Math.Min(Math.Abs(second[u]-edge),Math.Abs(third[u]-edge)));
+                            n++;
+                            if(diff<=2.8){
+                                good++;
+                                if(k<0)negative++;
+                                if(k>0)positive++;
+                            }
+                            loss+=Math.Min(diff,6);
+                        }
+                        if(n<Math.Max(9,radius*.58)||good<n*.75||negative<2||positive<2)continue;
+                        double value=(good-.10*loss)/n-.009*Math.Abs(x-cx);
+                        if(value>best){
+                            best=value;bestX=x;bestY=y;bestR=radius;bestTop=top;round=shape==1;
+                        }
+                    }
+                }
+            }
+            if(best<.58)return;
+            Tx=bestX;Ty=bestY;Radius=bestR;Top=bestTop;
+            Quality=best;Round=round;Slope=(Y-Ty)/Math.Abs(Dx);
+            Recovered=Ready=true;
+            Reason="已通过顶面轮廓复核";
+        }
+        // Ignore single-pixel edge changes and the appearance of a center
+        // marker. The final hold is always computed from the fresh observation.
         public bool Stable(Frame b) {
-            return b!=null && Ready && b.Ready && H==b.H &&
-                Math.Abs(X-b.X)<1.6&&Math.Abs(Y-b.Y)<1.7&&Math.Abs(Tx-b.Tx)<1.8&&Math.Abs(Ty-b.Ty)<2;
+            return b!=null && Ready && b.Ready && H==b.H && Math.Sign(Dx)==Math.Sign(b.Dx) &&
+                Math.Abs(X-b.X)<1.8&&Math.Abs(Y-b.Y)<2.1&&Math.Abs(Tx-b.Tx)<2.8&&Math.Abs(Ty-b.Ty)<2.8&&
+                Math.Abs(Aim-b.Aim)<2.7;
+        }
+        // Equal-size successive jumps can have identical pawn and target
+        // coordinates. Compare the surfaces and previous platforms as well.
+        public bool Advanced(Frame before){
+            if(!Ready)return false;
+            if(before==null)return true;
+            if(before.H!=H)return false;
+            int different=0, local=0;
+            for(int y=(int)(H*.30);y<H*.81;y+=4)
+                for(int x=8;x<W-8;x+=4){
+                    int i=y*W+x;
+                    if(Diff(C[i],before.C[i])<28)continue;
+                    different++;
+                    if(Math.Abs(x-Tx)<60&&Math.Abs(y-Ty)<64)local++;
+                }
+            if(Math.Abs(X-before.X)>3||Math.Abs(Y-before.Y)>3||
+               Math.Abs(Tx-before.Tx)>4 ||Math.Abs(Ty-before.Ty)>4)
+                return different>=35;
+            return different>=105 && local>=23;
         }
         public override string ToString() {
             return String.Format("{0}  pawn {1:F2},{2:F2} s{3:F0} target {4:F2},{5:F2} r{6} top{7} {8} q{9:F3} slope{10:F3} dist{11:F2}  mid {12:F2},{13:F2}",

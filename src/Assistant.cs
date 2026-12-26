@@ -11,16 +11,17 @@ namespace Landing {
     class Assistant:Form {
         static readonly Color Dark=Color.FromArgb(15,44,48), Teal=Color.FromArgb(0,116,95), Quiet=Color.FromArgb(78,100,104), Pale=Color.FromArgb(224,240,235);
         readonly Timing timing=new Timing();
-        readonly Button play=new Button(),once=new Button(),preview=new Button(),minus=new Button(),plus=new Button(),reset=new Button();
+        readonly Button play=new Button(),once=new Button(),preview=new Button(),minus=new Button(),plus=new Button(),reset=new Button(),records=new Button();
+        readonly History history=new History();
         readonly CheckBox learn=new CheckBox();
         readonly Label message=new Label();
         readonly float z;
         volatile bool running,stop;
         volatile bool closePending;
-        bool autoLearn=true;
+        bool autoLearn=true,viewingHistory,checking;
         Frame last;
         Bitmap picture;
-        int jumps;
+        int jumps,rechecks;
         double? error;
         bool hasF8,hasF9;
         string hint="进入游戏后，先点「预览」确认圆圈位置";
@@ -48,7 +49,9 @@ namespace Landing {
             message.Text=hint; Controls.Add(message);
             play.Click+=delegate{Begin(2);};once.Click+=delegate{Begin(1);};preview.Click+=delegate{Begin(0);};
             minus.Click+=delegate{Adjust(-.02);};plus.Click+=delegate{Adjust(.02);};
-            reset.Click+=delegate{timing.Rate=Timing.Initial;timing.Count=0;error=null;Notify(timing.Save()?"已恢复默认力度":"本次已恢复，未能写入本地设置");};
+            reset.Click+=delegate{timing.Reset(Timing.Initial);error=null;Notify(timing.Save()?"已恢复默认力度":"本次已恢复，未能写入本地设置");};
+            Btn(records,"运行记录",275,433,83,24,false,12);
+            records.Click+=delegate{ShowRecords();};
             Shown+=delegate{
                 hasF8=Desktop.RegisterHotKey(Handle,8,0x4000,119);
                 hasF9=Desktop.RegisterHotKey(Handle,9,0x4000,120);
@@ -88,6 +91,30 @@ namespace Landing {
             Notify(timing.Save()?"力度已调整，跳短加大，跳远减小":"已调整，未能写入本地设置");
         }
         void Notify(string s){message.Text=s;Invalidate();}
+        void ShowRecords(){
+            if(running||viewingHistory)return;
+            viewingHistory=true;
+            try{
+                using(Form dlg=new Form()){
+                    dlg.Text="运行记录 · 落点助手";
+                    dlg.StartPosition=FormStartPosition.CenterParent;
+                    dlg.Icon=Icon;dlg.MinimizeBox=false;dlg.MaximizeBox=false;
+                    dlg.ClientSize=new Size(P(520),P(390));dlg.BackColor=BackColor;
+                    Label info=new Label();
+                    info.Text="最近 80 条记录，仅保存在本机。偏差为正代表跳远，为负代表跳短。";
+                    info.Bounds=Box(13,12,496,30);info.Font=Ft(12,false);info.ForeColor=Quiet;
+                    info.TextAlign=ContentAlignment.MiddleLeft;
+                    TextBox list=new TextBox();
+                    list.Multiline=true;list.ReadOnly=true;list.ScrollBars=ScrollBars.Vertical;
+                    list.Bounds=Box(14,49,492,326);list.Font=Ft(13,false);
+                    list.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+                    list.BackColor=Color.White;list.ForeColor=Dark;list.BorderStyle=BorderStyle.FixedSingle;
+                    list.Text=history.Text;list.SelectionStart=0;list.SelectionLength=0;
+                    dlg.Controls.Add(list);dlg.Controls.Add(info);
+                    dlg.ShowDialog(this);
+                }
+            }finally{viewingHistory=false;}
+        }
         protected override void WndProc(ref Message m){
             if(m.Msg==0x0312){
                 IntPtr front=Desktop.GetForegroundWindow();
@@ -99,12 +126,14 @@ namespace Landing {
             base.WndProc(ref m);
         }
         void Begin(int mode) {
+            if(viewingHistory)return;
             if(running){stop=true;Notify("正在停止…");return;}
             IntPtr h=Desktop.FindGame();
             if(h==IntPtr.Zero){
+                history.Add("暂停 · 未找到可用的游戏窗口");
                 Notify("请打开电脑版微信「跳一跳」，不要最小化");return;
             }
-            stop=false;running=true;autoLearn=learn.Checked;
+            stop=false;running=true;checking=false;rechecks=0;autoLearn=learn.Checked;
             UpdateButtons();
             Notify("正在确认游戏窗口…");
             Desktop.SetForegroundWindow(h);
@@ -113,7 +142,7 @@ namespace Landing {
         }
         void UpdateButtons(){
             play.Text=running?"停止":"开始连跳"; play.BackColor=running?Color.FromArgb(163,65,47):Teal;
-            learn.Enabled=minus.Enabled=plus.Enabled=reset.Enabled=once.Enabled=preview.Enabled=!running;
+            records.Enabled=learn.Enabled=minus.Enabled=plus.Enabled=reset.Enabled=once.Enabled=preview.Enabled=!running;
             Invalidate();
         }
         bool Cancelled(){return stop||Desktop.Stopped();}
@@ -138,39 +167,65 @@ namespace Landing {
                 Notify(msg);
             }));
         }
-        Frame StableFrame(IntPtr h,Rectangle r,Frame before){
-            Frame a=null,f=null;
-            for(int i=0;i<13;i++){
+        Frame StableFrame(IntPtr h,Rectangle r,Frame before,Frame first=null){
+            FrameGate gate=new FrameGate(before);
+            Frame f=null;
+            Stopwatch timer=Stopwatch.StartNew();
+            long update=first==null?520:0;
+            bool retry=false;
+            while(timer.ElapsedMilliseconds<6200){
                 if(Cancelled())throw new OperationCanceledException();
-                f=Desktop.Read(h,r);
-                if(f.Stable(a)){
-                    if(before==null||!f.Stable(before)||Frame.Diff(f.C[(int)f.Ty*400+(int)f.Tx],before.C[(int)before.Ty*400+(int)before.Tx])>20)return f;
+                f=first??Desktop.Read(h,r); first=null;
+                if(gate.Accept(f)){
+                    if(retry)Invoke(new Action(delegate{
+                        checking=false;
+                        history.Add("复核成功 · "+f.Method+" · "+gate.Seen+" 帧");
+                    }));
+                    return f;
                 }
-                if(!f.Pawn&&i>=5&&before==null)break;
-                a=f;Wait(103,h);
+                if(timer.ElapsedMilliseconds>=update){
+                    if(!retry){
+                        Invoke(new Action(delegate{checking=true;rechecks++;}));
+                        retry=true;
+                    }
+                    update=timer.ElapsedMilliseconds+520;
+                    ShowFrame(f.Pawn?f:null,gate.Why+"，自动重试中…");
+                }
+                Wait(timer.ElapsedMilliseconds<1500?92:165,h);
             }
             if(f!=null&&f.Pawn)ShowFrame(f,"已暂停");
-            throw new Exception(f!=null&&!f.Ready?f.Reason:"未确认画面变化，已暂停");
+            throw new Exception(gate.Why+"，重试 6 秒后暂停");
         }
         void Run(IntPtr h,int mode){
             string result="已停止";
+            string kind=mode==0?"预览":mode==1?"单跳":"连跳";
+            int startCount=jumps;
             try{
                 Thread.Sleep(190);
                 for(int k=0;k<14&&Desktop.GetForegroundWindow()!=h;k++){if(Cancelled())throw new OperationCanceledException();Thread.Sleep(55);}
                 if(Desktop.GetForegroundWindow()!=h)throw new Exception("请先点游戏标题栏，再用快捷键操作");
                 Rectangle r=Desktop.GetBounds(h);
-                Frame f=StableFrame(h,r,null);
+                Frame before=null;
+                Frame f=StableFrame(h,r,before);
                 if(mode==0){
                     ShowFrame(f,"橙点为起点，绿圈为目标中心");
-                    result="已预览，橙点为起点，绿圈为目标中心";
+                    result=(f.ShortHop?"短跳 · ":"")+f.Method+"已确认，预览未按压";
                     return;
                 }
                 while(true){
+                    // Allow a delayed center marker or a second camera motion
+                    // to settle. Never fire from the stale preview.
+                    for(int check=0;;check++){
+                        ShowFrame(f,(f.ShortHop?"短跳 · ":"")+"准备按压 "+timing.Duration(f).ToString("0")+" 毫秒");
+                        Wait(115,h);
+                        Frame latest=Desktop.Read(h,r);
+                        if(latest.Stable(f)&&latest.Advanced(before)){
+                            f=latest;break;
+                        }
+                        if(check>=3)throw new Exception("按压前画面持续变化，已暂停");
+                        f=StableFrame(h,r,before,latest);
+                    }
                     double ms=timing.Duration(f);
-                    ShowFrame(f,"准备按压 "+ms.ToString("0")+" 毫秒");
-                    Wait(125,h);
-                    Frame latest=Desktop.Read(h,r);
-                    if(!latest.Stable(f))throw new Exception("画面变化，已暂停。请等平台稳定");
                     double elapsed=Desktop.Hold(h,r,ms,Cancelled,delegate{return closePending;});
                     Invoke(new Action(delegate{jumps++;error=null;Notify("正在等棋子落稳…");}));
                     Wait(1010,h);
@@ -181,6 +236,9 @@ namespace Landing {
                         if(e.Valid)error=e.Along;
                         learned=autoLearn&&timing.Learn(e,elapsed);
                         if(learned)saved=timing.Save();
+                        history.Add(String.Format("第 {0} 跳 · {1}{2} · {3:0.0} px · {4:0} ms · {5}",jumps,
+                            f.ShortHop?"短跳 ":"",f.Method,f.Aim,elapsed,
+                            e.Valid?"偏差 "+e.Along.ToString("+0.0;-0.0;0.0")+" px":"偏差待确认"));
                         Invalidate();
                     }));
                     string feedback=!saved?"校准成功，未能写入本地设置":!e.Valid?"平台已变化，本跳未校准":
@@ -189,13 +247,16 @@ namespace Landing {
                     ShowFrame(next,feedback);
                     if(mode==1)break;
                     Wait(420,h);
-                    f=next;
+                    before=f;f=next;
                 }
             }catch(OperationCanceledException){result="已停止，点「预览」可刷新画面";}
             catch(Exception e){result=e.Message;}
             finally{
                 BeginInvoke(new Action(delegate{
-                    running=false;UpdateButtons();Notify(result);
+                    checking=false;running=false;
+                    string summary=kind+(mode==0?"":" "+(jumps-startCount)+" 次")+(rechecks>0?" · 复核 "+rechecks+" 次":"");
+                    history.Add(summary+" · "+result);
+                    UpdateButtons();Notify(result);
                     if(closePending)Close();
                 }));
             }
@@ -247,9 +308,9 @@ namespace Landing {
             base.OnPaint(e);if(z<.1f)return;
             Graphics g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
             TextAt(g,"落点助手",18,12,132,40,23,Dark,true,false);
-            TextAt(g,"微信跳一跳",131,18,121,32,13,Quiet,false,false);
+            TextAt(g,"微信跳一跳  v2.0",131,18,144,32,13,Quiet,false,false);
             Fill(g,Box(285,18,81,28),running?Teal:Pale,13);
-            TextAt(g,running?"运行中":"已暂停",285,18,81,28,12,running?Color.White:Teal,true,true);
+            TextAt(g,checking?"复核中":running?"运行中":"已暂停",285,18,81,28,12,running?Color.White:Teal,true,true);
             PaintScene(g);
             Fill(g,Box(18,313,348,70),Color.White,11);
             string[] values={last!=null&&last.Ready?timing.Duration(last).ToString("F0"):"—",error.HasValue?error.Value.ToString("+0.0;-0.0;0.0"):"—",jumps.ToString()};

@@ -55,7 +55,15 @@ namespace Landing {
             result.Actual=Math.Sqrt((dx*dx+3*dy*dy)*.5);
             result.Along=result.Actual-a.Aim;
             result.Side=ey-ex*.577350269;
-            result.Valid=result.Match>.49 && Math.Abs(result.Side)<7 && Math.Abs(ex)<32 && dx>39 && Math.Abs(result.Actual/a.Aim-1)<.24;
+            // A tiny platform may yield a good match one stripe away from the
+            // true displacement. Independently estimate where the landed pawn
+            // is relative to the camera midpoint, and discard conflicting fits.
+            double camX=(b.X+b.Tx-2*Frame.CamX)*Math.Sign(a.Dx);
+            double camY=2*b.CamY-b.Ty-b.Y;
+            bool consistent=!b.Ready || (Math.Abs(camX-ex)<8 && Math.Abs(camY-ey)<6);
+            result.Valid=consistent && result.Match>.49 && Math.Abs(result.Side)<7 &&
+                Math.Abs(ex)<32 && dx>11 && result.Actual>13 &&
+                Math.Abs(result.Along)<Math.Max(7,a.Aim*.24);
             return result;
         }
     }
@@ -66,31 +74,62 @@ namespace Landing {
         public const double Bias=48;
         public double Rate=Initial;
         public int Count;
-        public double Duration(Frame a){return Rate*a.Aim+Bias;}
+        // Local adjustments are measured in milliseconds. A short hop must
+        // never multiply a one-pixel measurement error across all long jumps.
+        readonly double[] trim=new double[6];
+        static double Bucket(double distance){return Math.Max(0,Math.Min(5,(distance-40)/45.0));}
+        public double Estimate(double distance) {
+            double p=Bucket(distance);
+            int i=(int)p,j=Math.Min(i+1,5);
+            return Rate*distance+Bias+trim[i]*(1-(p-i))+trim[j]*(p-i);
+        }
+        public double Duration(Frame a){return Estimate(a.Aim);}
+        public void Reset(double value) {
+            Rate=Math.Max(3,Math.Min(5.8,value));Count=0;
+            Array.Clear(trim,0,trim.Length);
+        }
         public bool Learn(LandingError e,double ms) {
-            if(!e.Valid)return false;
-            double rate=(ms-Bias)/e.Actual;
-            if(rate<3.0||rate>5.8||Math.Abs(rate/Rate-1)>.24)return false;
-            double weight=Count==0?.4:Count<4?.26:.16;
-            Rate+=Math.Max(-.36,Math.Min(.36,rate-Rate))*weight;
+            if(!e.Valid || !(e.Actual>13&&e.Actual<330) || !(ms>=110&&ms<=1470))return false;
+            double residual=ms-Estimate(e.Actual);
+            if(Math.Abs(residual)>Math.Min(86,ms*.19))return false;
+            double delta=Math.Max(-30,Math.Min(30,residual));
+            double p=Bucket(e.Actual);
+            double global=e.Actual<96 ? 0 : delta*(Count<3?.13:.055)/e.Actual;
+            Rate=Math.Max(3,Math.Min(5.8,Rate+global));
+            for(int i=0;i<trim.Length;i++){
+                double weight=Math.Max(0,1-Math.Abs(p-i));
+                trim[i]=Math.Max(-24,Math.Min(24,trim[i]+weight*delta*.17));
+            }
             Count++;
             return true;
         }
+        public static string Folder {
+            get {return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"JumpCenter");}
+        }
         string PathName {
-            get {return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"JumpCenter","timing.txt");}
+            get {return Path.Combine(Folder,"timing.txt");}
         }
         public void Load(){
             try{
                 double value;
-                if(double.TryParse(File.ReadAllText(PathName),NumberStyles.Float,CultureInfo.InvariantCulture,out value)&&value>=3&&value<=5.8) {
-                    Rate=value; Count=2;
-                }
+                if(!double.TryParse(File.ReadAllText(PathName),NumberStyles.Float,CultureInfo.InvariantCulture,out value)||
+                    !(value>=3&&value<=5.8))return;
+                Rate=value; Count=3;
+                string[] lines=File.ReadAllLines(Path.Combine(Folder,"adjustments.txt"));
+                if(lines.Length!=trim.Length+1||lines[0]!=Rate.ToString("F6",CultureInfo.InvariantCulture))return;
+                for(int i=0;i<trim.Length;i++)
+                    if(double.TryParse(lines[i+1],NumberStyles.Float,CultureInfo.InvariantCulture,out value)&&Math.Abs(value)<=24)
+                        trim[i]=value;
             }catch {}
         }
         public bool Save(){
             try{
-                Directory.CreateDirectory(Path.GetDirectoryName(PathName));
-                File.WriteAllText(PathName,Rate.ToString("F6",CultureInfo.InvariantCulture));
+                Directory.CreateDirectory(Folder);
+                string[] values=new string[trim.Length+1];
+                values[0]=Rate.ToString("F6",CultureInfo.InvariantCulture);
+                for(int i=0;i<trim.Length;i++)values[i+1]=trim[i].ToString("F3",CultureInfo.InvariantCulture);
+                File.WriteAllText(PathName,values[0]);
+                File.WriteAllLines(Path.Combine(Folder,"adjustments.txt"),values);
                 return true;
             }catch{return false;}
         }
